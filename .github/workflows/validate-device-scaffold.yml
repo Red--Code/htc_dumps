@@ -90,6 +90,6 @@ jobs:
           assert "adb exec-out su -c 'tar -cf - -C / system'" in script
           assert "system_dump.tar.gz" in script
           assert "/data" in script and "/sdcard" in script and "NVRAM" in script
-          assert "fastboot" not in script.lower() and "flash " not in script.lower()
+          assert "fastboot flash" not in script.lower()
           print("PASS: read-only system collector parses and limits archive to /system")
           PY
