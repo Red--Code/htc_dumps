@@ -1,0 +1,70 @@
+name: Validate HTC M9+ device-tree scaffold
+
+on:
+  push:
+    branches:
+      - android9-port-work
+    paths:
+      - "device/htc/hiau_ml_tuhl/**"
+      - ".github/workflows/validate-device-scaffold.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate evidence-backed board and product values
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          root = Path("device/htc/hiau_ml_tuhl")
+          board = (root / "BoardConfig.mk").read_text()
+          product = (root / "lineage_hiau_ml_tuhl.mk").read_text()
+          device = (root / "device.mk").read_text()
+          products = (root / "AndroidProducts.mk").read_text()
+          readme = (root / "README.md").read_text()
+
+          required = {
+              "TARGET_BOARD_PLATFORM": "mt6795",
+              "TARGET_ARCH": "arm64",
+              "TARGET_2ND_ARCH": "arm",
+              "BOARD_KERNEL_BASE": "0x40078000",
+              "BOARD_KERNEL_PAGESIZE": "2048",
+              "BOARD_KERNEL_CMDLINE": "bootopt=64S3,32N2,64N2",
+              "BOARD_BOOTIMAGE_PARTITION_SIZE": "33554432",
+              "BOARD_RECOVERYIMAGE_PARTITION_SIZE": "33554432",
+              "BOARD_SYSTEMIMAGE_PARTITION_SIZE": "4949278720",
+              "BOARD_USERDATAIMAGE_PARTITION_SIZE": "25107103744",
+          }
+          for key, expected in required.items():
+              match = re.search(rf"^\\s*{re.escape(key)}\\s*:=\\s*(.+?)\\s*$", board, re.M)
+              assert match, f"Missing active BoardConfig assignment: {key}"
+              assert match.group(1) == expected, f"{key}: expected {expected}, got {match.group(1)}"
+
+          for name in ("AndroidProducts.mk", "BoardConfig.mk", "device.mk", "lineage_hiau_ml_tuhl.mk", "README.md"):
+              assert (root / name).is_file(), f"Missing {name}"
+
+          assert "lineage_hiau_ml_tuhl-userdebug" in products
+          assert "PRODUCT_NAME := lineage_hiau_ml_tuhl" in product
+          assert "PRODUCT_DEVICE := hiau_ml_tuhl" in product
+          assert "PRODUCT_SHIPPING_API_LEVEL := 23" in product
+          assert "TARGET_COPY_OUT_VENDOR := system/vendor" in device
+
+          # Fail closed: the available 3.10.61 reference kernel must not be
+          # selected as a drop-in replacement for the phone's 3.10.72 kernel.
+          for key in ("TARGET_KERNEL_SOURCE", "TARGET_KERNEL_CONFIG", "TARGET_PREBUILT_KERNEL"):
+              active = re.search(rf"^\\s*{key}\\s*[:?+]?=", board, re.M)
+              assert not active, f"{key} must remain unset until kernel compatibility is established"
+          assert "3.10.72-00985-g797d1b3" in readme
+          assert "not yet a complete device tree" in readme.lower()
+
+          print("PASS: board platform, dual ABI, stock boot header and measured partitions")
+          print("PASS: product registration, API-23 identity and legacy /system/vendor layout")
+          print("PASS: no unverified 3.10.61 kernel selected for the 3.10.72 handset")
+          PY
