@@ -9,8 +9,8 @@
 set -Eeuo pipefail
 umask 077
 
-OUT_DIR="$1"
-if [[ -z "$OUT_DIR" ]]; then OUT_DIR="m9p-system-dump"; fi
+OUT_DIR="m9p-system-dump"
+if (( $# > 0 )) && [[ -n "$1" ]]; then OUT_DIR="$1"; fi
 mkdir -p "$OUT_DIR"
 
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -20,8 +20,9 @@ need adb
 need tar
 need gzip
 need sha256sum
-need awk
 need grep
+need stat
+need wc
 
 adb get-state >/dev/null 2>&1 || die "No ADB device. Boot normal Android and enable USB debugging."
 DEVICE="$(adb shell getprop ro.product.device 2>/dev/null | tr -d '\r')"
