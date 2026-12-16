@@ -30,7 +30,7 @@ jobs:
           K=/tmp/e56ml/kernel
           test -s "$K"
           python3 - <<'PY'
-          import hashlib, re, zlib
+          import hashlib, re, struct, subprocess, zlib
           from pathlib import Path
 
           p = Path("/tmp/e56ml/kernel")
@@ -41,6 +41,7 @@ jobs:
               "- Repository: https://github.com/sabpprook/android_device_htc_e56ml/tree/android-6.0",
               f"- Kernel blob bytes: {len(blob)}",
               f"- Kernel blob SHA-256: {hashlib.sha256(blob).hexdigest()}",
+              f"- Gzip trailer ISIZE: {struct.unpack('<I', blob[-4:])[0] if len(blob) >= 4 else 'unknown'}",
               "",
           ]
 
@@ -52,27 +53,30 @@ jobs:
                   f"- bytes trailing after gzip member: {len(decoder.unused_data)}",
                   f"- decompressed payload bytes: {len(image)}",
                   f"- decompressed payload SHA-256: {hashlib.sha256(image).hexdigest()}",
+                  f"- first 64 bytes: {image[:64].hex()}",
+                  f"- ARM64 Image magic at offset 0x38: {image[0x38:0x40]!r}",
               ]
               Path("report/x9-kernel-decompressed.bin").write_bytes(image)
+              Path("report/x9-kernel-decompressed.bin.txt").write_text(
+                  subprocess.run(["file", "report/x9-kernel-decompressed.bin"], capture_output=True, text=True).stdout
+              )
           except zlib.error as exc:
               report.append(f"- gzip decompression failed: {exc}")
               image = b""
 
-          strings = [x.decode("ascii", "replace") for x in re.findall(rb"[\\x20-\\x7e]{6,}", image)]
+          strings = [x.decode("ascii", "replace") for x in re.findall(rb"[\\x20-\\x7e]{4,}", image)]
           version_hits = [x for x in strings if "Linux version " in x]
           release_hits = [x for x in strings if re.search(r"3\\.10\\.\\d+", x)]
-          compiler_hits = [x for x in strings if any(k in x.lower() for k in ("gcc:", "gcc version", "clang version"))]
+          build_hits = [x for x in strings if any(k in x.lower() for k in ("gcc:", "gcc version", "clang version", "android", "mt6795", "mediatek"))]
 
           report += ["", "## Linux version strings"]
           report += ["- " + x for x in version_hits[:30]] or ["- No Linux version string found in decompressed payload."]
           report += ["", "## 3.10 release strings"]
           report += ["- " + x for x in release_hits[:60]] or ["- No 3.10 release string found."]
-          report += ["", "## Compiler strings"]
-          report += ["- " + x for x in compiler_hits[:30]] or ["- No compiler string found."]
-
-          fdt_offsets = [m.start() for m in re.finditer(bytes.fromhex("d00dfeed"), image)]
-          report += ["", "## Appended FDT markers"]
-          report += ["- " + str(x) for x in fdt_offsets[:30]] or ["- No FDT marker found."]
+          report += ["", "## Platform/compiler strings"]
+          report += ["- " + x for x in build_hits[:60]] or ["- No relevant platform/compiler strings found."]
+          report += ["", "## FDT marker offsets"]
+          report += ["- " + str(m.start()) for m in re.finditer(bytes.fromhex("d00dfeed"), image)][:30] or ["- No FDT marker found."]
           Path("report/x9-kernel.txt").write_text("\\n".join(report) + "\\n")
           PY
 
@@ -89,12 +93,13 @@ jobs:
             grep -E 'TARGET_BOARD_PLATFORM|TARGET_BOOTLOADER_BOARD_NAME|TARGET_ARCH|BOARD_KERNEL_CMDLINE|BOARD_KERNEL_BASE|BOARD_KERNEL_PAGESIZE|BOARD_MKBOOTIMG_ARGS|BOARD_BOOTIMAGE_PARTITION_SIZE|BOARD_RECOVERYIMAGE_PARTITION_SIZE|TARGET_PREBUILT_KERNEL' /tmp/e56ml/BoardConfig.mk
           } > report/x9-board-summary.txt
 
-      - name: Upload text-only report and decompressed metadata
+      - name: Upload inspection report
         uses: actions/upload-artifact@v4
         with:
-          name: htc-m9p-x9-kernel-reference-decompressed
+          name: htc-m9p-x9-kernel-reference-decompressed-v2
           path: |
             report/x9-kernel.txt
+            report/x9-kernel-decompressed.bin.txt
             report/x9-BoardConfig.mk
             report/x9-recovery.fstab
             report/x9-fstab.mt6795
