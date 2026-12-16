@@ -1,0 +1,95 @@
+name: Validate HTC M9+ device-tree scaffold
+
+on:
+  push:
+    branches:
+      - android9-port-work
+    paths:
+      - "device/htc/hiau_ml_tuhl/**"
+      - "scripts/collect-stock-system.sh"
+      - ".github/workflows/validate-device-scaffold.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate evidence-backed board, product and collector
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          root = Path("device/htc/hiau_ml_tuhl")
+          board = (root / "BoardConfig.mk").read_text()
+          product = (root / "lineage_hiau_ml_tuhl.mk").read_text()
+          device = (root / "device.mk").read_text()
+          products = (root / "AndroidProducts.mk").read_text()
+          readme = (root / "README.md").read_text()
+          collector = Path("scripts/collect-stock-system.sh")
+
+          def assignment(text, key):
+              for line in text.splitlines():
+                  line = line.strip()
+                  if line.startswith(key) and ":=" in line:
+                      lhs, rhs = line.split(":=", 1)
+                      if lhs.strip() == key:
+                          return rhs.strip()
+              return None
+
+          required = {
+              "TARGET_BOARD_PLATFORM": "mt6795",
+              "TARGET_ARCH": "arm64",
+              "TARGET_2ND_ARCH": "arm",
+              "BOARD_KERNEL_BASE": "0x40078000",
+              "BOARD_KERNEL_PAGESIZE": "2048",
+              "BOARD_KERNEL_CMDLINE": "bootopt=64S3,32N2,64N2",
+              "BOARD_BOOTIMAGE_PARTITION_SIZE": "33554432",
+              "BOARD_RECOVERYIMAGE_PARTITION_SIZE": "33554432",
+              "BOARD_SYSTEMIMAGE_PARTITION_SIZE": "4949278720",
+              "BOARD_USERDATAIMAGE_PARTITION_SIZE": "25107103744",
+          }
+          for key, expected in required.items():
+              actual = assignment(board, key)
+              assert actual == expected, f"{key}: expected {expected}, got {actual!r}"
+
+          for name in ("AndroidProducts.mk", "BoardConfig.mk", "device.mk", "lineage_hiau_ml_tuhl.mk", "README.md"):
+              assert (root / name).is_file(), f"Missing {name}"
+
+          assert "lineage_hiau_ml_tuhl-userdebug" in products
+          assert "PRODUCT_NAME := lineage_hiau_ml_tuhl" in product
+          assert "PRODUCT_DEVICE := hiau_ml_tuhl" in product
+          assert "PRODUCT_SHIPPING_API_LEVEL := 23" in product
+          assert assignment(device, "TARGET_COPY_OUT_VENDOR") == "system/vendor"
+
+          # Fail closed: the public 3.10.61 reference kernel must not be selected
+          # as a drop-in replacement for this handset's 3.10.72 stock kernel.
+          for key in ("TARGET_KERNEL_SOURCE", "TARGET_KERNEL_CONFIG", "TARGET_PREBUILT_KERNEL"):
+              active = any(
+                  line.strip().startswith(key) and "=" in line and not line.lstrip().startswith("#")
+                  for line in board.splitlines()
+              )
+              assert not active, f"{key} must remain unset pending kernel compatibility review"
+
+          assert "3.10.72-00985-g797d1b3" in readme
+          assert "not yet a complete device tree" in readme.lower()
+
+          print("PASS: board platform, dual ABI, stock boot header and measured partitions")
+          print("PASS: product registration, API-23 identity and legacy /system/vendor layout")
+          print("PASS: no unverified 3.10.61 kernel selected for the 3.10.72 handset")
+
+          import subprocess
+          subprocess.run(["bash", "-n", str(collector)], check=True)
+          script = collector.read_text()
+          assert "adb exec-out su -c 'tar -cf - -C / system'" in script
+          assert "system_dump.tar.gz" in script
+          assert "/data" in script and "/sdcard" in script and "NVRAM" in script
+          assert "fastboot flash" not in script.lower()
+          print("PASS: read-only system collector parses and limits archive to /system")
+          PY
