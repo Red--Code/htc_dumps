@@ -19,16 +19,27 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Validate evidence-backed board and product values
+        shell: bash
         run: |
+          set -euo pipefail
           python3 - <<'PY'
           from pathlib import Path
-          import re
+
           root = Path("device/htc/hiau_ml_tuhl")
           board = (root / "BoardConfig.mk").read_text()
           product = (root / "lineage_hiau_ml_tuhl.mk").read_text()
           device = (root / "device.mk").read_text()
           products = (root / "AndroidProducts.mk").read_text()
           readme = (root / "README.md").read_text()
+
+          def assignment(text, key):
+              for line in text.splitlines():
+                  line = line.strip()
+                  if line.startswith(key) and ":=" in line:
+                      lhs, rhs = line.split(":=", 1)
+                      if lhs.strip() == key:
+                          return rhs.strip()
+              return None
 
           required = {
               "TARGET_BOARD_PLATFORM": "mt6795",
@@ -43,9 +54,8 @@ jobs:
               "BOARD_USERDATAIMAGE_PARTITION_SIZE": "25107103744",
           }
           for key, expected in required.items():
-              match = re.search(rf"^\\s*{re.escape(key)}\\s*:=\\s*(.+?)\\s*$", board, re.M)
-              assert match, f"Missing active BoardConfig assignment: {key}"
-              assert match.group(1) == expected, f"{key}: expected {expected}, got {match.group(1)}"
+              actual = assignment(board, key)
+              assert actual == expected, f"{key}: expected {expected}, got {actual!r}"
 
           for name in ("AndroidProducts.mk", "BoardConfig.mk", "device.mk", "lineage_hiau_ml_tuhl.mk", "README.md"):
               assert (root / name).is_file(), f"Missing {name}"
@@ -54,13 +64,17 @@ jobs:
           assert "PRODUCT_NAME := lineage_hiau_ml_tuhl" in product
           assert "PRODUCT_DEVICE := hiau_ml_tuhl" in product
           assert "PRODUCT_SHIPPING_API_LEVEL := 23" in product
-          assert "TARGET_COPY_OUT_VENDOR := system/vendor" in device
+          assert assignment(device, "TARGET_COPY_OUT_VENDOR") == "system/vendor"
 
-          # Fail closed: the available 3.10.61 reference kernel must not be
-          # selected as a drop-in replacement for the phone's 3.10.72 kernel.
+          # Fail closed: the public 3.10.61 reference kernel must not be selected
+          # as a drop-in replacement for this handset's 3.10.72 stock kernel.
           for key in ("TARGET_KERNEL_SOURCE", "TARGET_KERNEL_CONFIG", "TARGET_PREBUILT_KERNEL"):
-              active = re.search(rf"^\\s*{key}\\s*[:?+]?=", board, re.M)
-              assert not active, f"{key} must remain unset until kernel compatibility is established"
+              active = any(
+                  line.strip().startswith(key) and "=" in line and not line.lstrip().startswith("#")
+                  for line in board.splitlines()
+              )
+              assert not active, f"{key} must remain unset pending kernel compatibility review"
+
           assert "3.10.72-00985-g797d1b3" in readme
           assert "not yet a complete device tree" in readme.lower()
 
