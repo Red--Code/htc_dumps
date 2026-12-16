@@ -1,0 +1,153 @@
+name: Inspect public HTC One X9 prebuilt kernel
+
+on:
+  push:
+    branches:
+      - android9-source-assessment
+    paths:
+      - ".github/workflows/inspect-x9-kernel.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out assessment repository
+        uses: actions/checkout@v4
+
+      - name: Install device-tree tools
+        run: sudo apt-get update && sudo apt-get install -y device-tree-compiler
+
+      - name: Fetch public HTC One X9 device tree
+        run: |
+          git clone --depth=1 --branch android-6.0 https://github.com/sabpprook/android_device_htc_e56ml.git /tmp/e56ml
+
+      - name: Inspect gzip payload and appended hardware data
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          test -s /tmp/e56ml/kernel
+          python3 - <<'PY'
+          import hashlib, re, struct, zlib
+          from pathlib import Path
+
+          blob = Path("/tmp/e56ml/kernel").read_bytes()
+          starts = [m.start() for m in re.finditer(b"\x1f\x8b\x08", blob)]
+          report = [
+              "# HTC One X9 prebuilt-kernel container audit",
+              "",
+              f"- Blob bytes: {len(blob)}",
+              f"- Blob SHA-256: {hashlib.sha256(blob).hexdigest()}",
+              f"- Gzip magic offsets: {starts}",
+              "",
+          ]
+
+          decoded = None
+          stream_end = None
+          unused = b""
+          for start in starts:
+              dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+              try:
+                  out = dec.decompress(blob[start:]) + dec.flush()
+                  if dec.eof and len(out) > 1_000_000:
+                      decoded = out
+                      unused = dec.unused_data
+                      stream_end = len(blob) - len(unused)
+                      break
+              except zlib.error:
+                  pass
+
+          if decoded is None:
+              raise SystemExit("No complete large gzip stream found in kernel blob")
+
+          isize = struct.unpack("<I", blob[stream_end-4:stream_end])[0]
+          crc32 = struct.unpack("<I", blob[stream_end-8:stream_end-4])[0]
+          report += [
+              f"- Gzip member end (exclusive): {stream_end}",
+              f"- Gzip footer CRC32: 0x{crc32:08x}",
+              f"- Gzip footer ISIZE: {isize}",
+              f"- Decoded stream bytes: {len(decoded)}",
+              f"- Decoded SHA-256: {hashlib.sha256(decoded).hexdigest()}",
+              f"- Outer trailing bytes after gzip: {len(unused)}",
+              f"- Trailing SHA-256: {hashlib.sha256(unused).hexdigest()}",
+              "",
+          ]
+
+          def scan_fdt(data):
+              found = []
+              pos = 0
+              while True:
+                  pos = data.find(bytes.fromhex("d00dfeed"), pos)
+                  if pos < 0:
+                      break
+                  if pos + 8 <= len(data):
+                      total = struct.unpack(">I", data[pos+4:pos+8])[0]
+                      found.append((pos, total, pos+total <= len(data)))
+                  pos += 1
+              return found
+
+          fdts = scan_fdt(unused)
+          report += ["## Appended FDT scan"]
+          report += [f"- offset={off} size={size} in_bounds={ok}" for off,size,ok in fdts] or ["- No FDT header found."]
+          if len(fdts) == 1 and fdts[0][2]:
+              off, size, _ = fdts[0]
+              Path("/tmp/e56ml-appended.dtb").write_bytes(unused[off:off+size])
+              report.append(f"- Extracted a {size}-byte DTB for text-only hardware-node inspection.")
+
+          strings = [x.decode("ascii", "replace") for x in re.findall(rb"[\x20-\x7e]{5,}", decoded + unused)]
+          version_hits = [x for x in strings if "Linux version " in x]
+          release_hits = [x for x in strings if re.search(r"3\.10\.\d+", x)]
+          platform_hits = [x for x in strings if any(k in x.lower() for k in ("mt6795", "mediatek", "gcc version", "clang version", "gcc:"))]
+          report += ["", "## Kernel version strings"]
+          report += ["- " + x for x in version_hits[:30]] or ["- No Linux version string found."]
+          report += ["", "## Release/compiler/platform strings"]
+          report += ["- " + x for x in (release_hits + platform_hits)[:100]] or ["- No relevant release/compiler/platform strings found."]
+          Path("report/x9-kernel.txt").write_text("\n".join(report) + "\n")
+          PY
+
+      - name: Decompile the appended X9 DTB to a text-only hardware description
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -s /tmp/e56ml-appended.dtb ]; then
+            dtc -q -I dtb -O dts /tmp/e56ml-appended.dtb > report/x9-hardware.dts
+            {
+              echo "# X9 device-tree hardware summary"
+              echo
+              grep -E 'model =|compatible =|panel|display|touch|fingerprint|fpc|nfc|camera|sensor|gpio' report/x9-hardware.dts | head -n 300 || true
+            } > report/x9-hardware-summary.txt
+          else
+            echo "No appended DTB was extracted." > report/x9-hardware-summary.txt
+          fi
+
+      - name: Capture X9 board layout for comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp /tmp/e56ml/BoardConfig.mk report/x9-BoardConfig.mk
+          cp /tmp/e56ml/recovery.fstab report/x9-recovery.fstab
+          cp /tmp/e56ml/recovery/root/fstab.mt6795 report/x9-fstab.mt6795
+          {
+            echo "# HTC One X9 device tree BoardConfig comparison"
+            echo
+            grep -E 'TARGET_BOARD_PLATFORM|TARGET_BOOTLOADER_BOARD_NAME|TARGET_ARCH|BOARD_KERNEL_CMDLINE|BOARD_KERNEL_BASE|BOARD_KERNEL_PAGESIZE|BOARD_MKBOOTIMG_ARGS|BOARD_BOOTIMAGE_PARTITION_SIZE|BOARD_RECOVERYIMAGE_PARTITION_SIZE|TARGET_PREBUILT_KERNEL' /tmp/e56ml/BoardConfig.mk
+          } > report/x9-board-summary.txt
+
+      - name: Upload text-only audit
+        uses: actions/upload-artifact@v4
+        with:
+          name: htc-m9p-x9-kernel-and-dtb-audit
+          path: |
+            report/x9-kernel.txt
+            report/x9-hardware.dts
+            report/x9-hardware-summary.txt
+            report/x9-BoardConfig.mk
+            report/x9-recovery.fstab
+            report/x9-fstab.mt6795
+            report/x9-board-summary.txt
+          if-no-files-found: error
+          retention-days: 14
