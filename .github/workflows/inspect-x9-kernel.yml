@@ -18,6 +18,9 @@ jobs:
       - name: Check out assessment repository
         uses: actions/checkout@v4
 
+      - name: Install device-tree tools
+        run: sudo apt-get update && sudo apt-get install -y device-tree-compiler
+
       - name: Fetch public HTC One X9 device tree
         run: |
           git clone --depth=1 --branch android-6.0 https://github.com/sabpprook/android_device_htc_e56ml.git /tmp/e56ml
@@ -46,7 +49,6 @@ jobs:
           decoded = None
           stream_end = None
           unused = b""
-          errors = []
           for start in starts:
               dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
               try:
@@ -56,18 +58,15 @@ jobs:
                       unused = dec.unused_data
                       stream_end = len(blob) - len(unused)
                       break
-              except zlib.error as exc:
-                  errors.append(f"offset {start}: {exc}")
+              except zlib.error:
+                  pass
 
           if decoded is None:
               raise SystemExit("No complete large gzip stream found in kernel blob")
 
-          # Gzip footer belongs at the end of the gzip member, not at EOF of
-          # the outer file: this prebuilt may append DTB/vendor data after it.
           isize = struct.unpack("<I", blob[stream_end-4:stream_end])[0]
           crc32 = struct.unpack("<I", blob[stream_end-8:stream_end-4])[0]
           report += [
-              f"- Gzip stream start: {starts[0]}",
               f"- Gzip member end (exclusive): {stream_end}",
               f"- Gzip footer CRC32: 0x{crc32:08x}",
               f"- Gzip footer ISIZE: {isize}",
@@ -75,7 +74,6 @@ jobs:
               f"- Decoded SHA-256: {hashlib.sha256(decoded).hexdigest()}",
               f"- Outer trailing bytes after gzip: {len(unused)}",
               f"- Trailing SHA-256: {hashlib.sha256(unused).hexdigest()}",
-              f"- Decoded first 64 bytes: {decoded[:64].hex()}",
               "",
           ]
 
@@ -92,12 +90,13 @@ jobs:
                   pos += 1
               return found
 
-          report += ["## Appended FDT scan (outer trailing bytes)"]
           fdts = scan_fdt(unused)
+          report += ["## Appended FDT scan"]
           report += [f"- offset={off} size={size} in_bounds={ok}" for off,size,ok in fdts] or ["- No FDT header found."]
-          report += ["", "## FDT scan in decoded payload"]
-          inner_fdts = scan_fdt(decoded)
-          report += [f"- offset={off} size={size} in_bounds={ok}" for off,size,ok in inner_fdts] or ["- No FDT header found."]
+          if len(fdts) == 1 and fdts[0][2]:
+              off, size, _ = fdts[0]
+              Path("/tmp/e56ml-appended.dtb").write_bytes(unused[off:off+size])
+              report.append(f"- Extracted a {size}-byte DTB for text-only hardware-node inspection.")
 
           strings = [x.decode("ascii", "replace") for x in re.findall(rb"[\x20-\x7e]{5,}", decoded + unused)]
           version_hits = [x for x in strings if "Linux version " in x]
@@ -106,17 +105,24 @@ jobs:
           report += ["", "## Kernel version strings"]
           report += ["- " + x for x in version_hits[:30]] or ["- No Linux version string found."]
           report += ["", "## Release/compiler/platform strings"]
-          report += ["- " + x for x in (release_hits + platform_hits)[:80]] or ["- No relevant release/compiler/platform strings found."]
-
-          report += ["", "## Container interpretation"]
-          report += [
-              "- The decompressed payload is not assumed to be a bootable kernel image merely because gzip decoding succeeded.",
-              "- The outer trailing region is inspected separately for appended DTBs or other data.",
-              "- This report does not establish compatibility with the M9+ board.",
-          ]
-
+          report += ["- " + x for x in (release_hits + platform_hits)[:100]] or ["- No relevant release/compiler/platform strings found."]
           Path("report/x9-kernel.txt").write_text("\n".join(report) + "\n")
           PY
+
+      - name: Decompile the appended X9 DTB to a text-only hardware description
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -s /tmp/e56ml-appended.dtb ]; then
+            dtc -q -I dtb -O dts /tmp/e56ml-appended.dtb > report/x9-hardware.dts
+            {
+              echo "# X9 device-tree hardware summary"
+              echo
+              grep -E 'model =|compatible =|panel|display|touch|fingerprint|fpc|nfc|camera|sensor|gpio' report/x9-hardware.dts | head -n 300 || true
+            } > report/x9-hardware-summary.txt
+          else
+            echo "No appended DTB was extracted." > report/x9-hardware-summary.txt
+          fi
 
       - name: Capture X9 board layout for comparison
         shell: bash
@@ -134,9 +140,11 @@ jobs:
       - name: Upload text-only audit
         uses: actions/upload-artifact@v4
         with:
-          name: htc-m9p-x9-kernel-reference-container-audit
+          name: htc-m9p-x9-kernel-and-dtb-audit
           path: |
             report/x9-kernel.txt
+            report/x9-hardware.dts
+            report/x9-hardware-summary.txt
             report/x9-BoardConfig.mk
             report/x9-recovery.fstab
             report/x9-fstab.mt6795
