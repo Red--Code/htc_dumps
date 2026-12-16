@@ -22,62 +22,100 @@ jobs:
         run: |
           git clone --depth=1 --branch android-6.0 https://github.com/sabpprook/android_device_htc_e56ml.git /tmp/e56ml
 
-      - name: Decompress and inspect the kernel payload
+      - name: Inspect gzip payload and appended hardware data
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p report
-          K=/tmp/e56ml/kernel
-          test -s "$K"
+          test -s /tmp/e56ml/kernel
           python3 - <<'PY'
-          import hashlib, re, struct, subprocess, zlib
+          import hashlib, re, struct, zlib
           from pathlib import Path
 
-          p = Path("/tmp/e56ml/kernel")
-          blob = p.read_bytes()
+          blob = Path("/tmp/e56ml/kernel").read_bytes()
+          starts = [m.start() for m in re.finditer(b"\x1f\x8b\x08", blob)]
           report = [
-              "# HTC One X9 public prebuilt kernel inspection (decompressed)",
+              "# HTC One X9 prebuilt-kernel container audit",
               "",
-              "- Repository: https://github.com/sabpprook/android_device_htc_e56ml/tree/android-6.0",
-              f"- Kernel blob bytes: {len(blob)}",
-              f"- Kernel blob SHA-256: {hashlib.sha256(blob).hexdigest()}",
-              f"- Gzip trailer ISIZE: {struct.unpack('<I', blob[-4:])[0] if len(blob) >= 4 else 'unknown'}",
+              f"- Blob bytes: {len(blob)}",
+              f"- Blob SHA-256: {hashlib.sha256(blob).hexdigest()}",
+              f"- Gzip magic offsets: {starts}",
               "",
           ]
 
-          decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
-          try:
-              image = decoder.decompress(blob) + decoder.flush()
-              report += [
-                  f"- gzip stream completed: {decoder.eof}",
-                  f"- bytes trailing after gzip member: {len(decoder.unused_data)}",
-                  f"- decompressed payload bytes: {len(image)}",
-                  f"- decompressed payload SHA-256: {hashlib.sha256(image).hexdigest()}",
-                  f"- first 64 bytes: {image[:64].hex()}",
-                  f"- ARM64 Image magic at offset 0x38: {image[0x38:0x40]!r}",
-              ]
-              Path("report/x9-kernel-decompressed.bin").write_bytes(image)
-              Path("report/x9-kernel-decompressed.bin.txt").write_text(
-                  subprocess.run(["file", "report/x9-kernel-decompressed.bin"], capture_output=True, text=True).stdout
-              )
-          except zlib.error as exc:
-              report.append(f"- gzip decompression failed: {exc}")
-              image = b""
+          decoded = None
+          stream_end = None
+          unused = b""
+          errors = []
+          for start in starts:
+              dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+              try:
+                  out = dec.decompress(blob[start:]) + dec.flush()
+                  if dec.eof and len(out) > 1_000_000:
+                      decoded = out
+                      unused = dec.unused_data
+                      stream_end = len(blob) - len(unused)
+                      break
+              except zlib.error as exc:
+                  errors.append(f"offset {start}: {exc}")
 
-          strings = [x.decode("ascii", "replace") for x in re.findall(rb"[\\x20-\\x7e]{4,}", image)]
+          if decoded is None:
+              raise SystemExit("No complete large gzip stream found in kernel blob")
+
+          # Gzip footer belongs at the end of the gzip member, not at EOF of
+          # the outer file: this prebuilt may append DTB/vendor data after it.
+          isize = struct.unpack("<I", blob[stream_end-4:stream_end])[0]
+          crc32 = struct.unpack("<I", blob[stream_end-8:stream_end-4])[0]
+          report += [
+              f"- Gzip stream start: {starts[0]}",
+              f"- Gzip member end (exclusive): {stream_end}",
+              f"- Gzip footer CRC32: 0x{crc32:08x}",
+              f"- Gzip footer ISIZE: {isize}",
+              f"- Decoded stream bytes: {len(decoded)}",
+              f"- Decoded SHA-256: {hashlib.sha256(decoded).hexdigest()}",
+              f"- Outer trailing bytes after gzip: {len(unused)}",
+              f"- Trailing SHA-256: {hashlib.sha256(unused).hexdigest()}",
+              f"- Decoded first 64 bytes: {decoded[:64].hex()}",
+              "",
+          ]
+
+          def scan_fdt(data):
+              found = []
+              pos = 0
+              while True:
+                  pos = data.find(bytes.fromhex("d00dfeed"), pos)
+                  if pos < 0:
+                      break
+                  if pos + 8 <= len(data):
+                      total = struct.unpack(">I", data[pos+4:pos+8])[0]
+                      found.append((pos, total, pos+total <= len(data)))
+                  pos += 1
+              return found
+
+          report += ["## Appended FDT scan (outer trailing bytes)"]
+          fdts = scan_fdt(unused)
+          report += [f"- offset={off} size={size} in_bounds={ok}" for off,size,ok in fdts] or ["- No FDT header found."]
+          report += ["", "## FDT scan in decoded payload"]
+          inner_fdts = scan_fdt(decoded)
+          report += [f"- offset={off} size={size} in_bounds={ok}" for off,size,ok in inner_fdts] or ["- No FDT header found."]
+
+          strings = [x.decode("ascii", "replace") for x in re.findall(rb"[\x20-\x7e]{5,}", decoded + unused)]
           version_hits = [x for x in strings if "Linux version " in x]
-          release_hits = [x for x in strings if re.search(r"3\\.10\\.\\d+", x)]
-          build_hits = [x for x in strings if any(k in x.lower() for k in ("gcc:", "gcc version", "clang version", "android", "mt6795", "mediatek"))]
+          release_hits = [x for x in strings if re.search(r"3\.10\.\d+", x)]
+          platform_hits = [x for x in strings if any(k in x.lower() for k in ("mt6795", "mediatek", "gcc version", "clang version", "gcc:"))]
+          report += ["", "## Kernel version strings"]
+          report += ["- " + x for x in version_hits[:30]] or ["- No Linux version string found."]
+          report += ["", "## Release/compiler/platform strings"]
+          report += ["- " + x for x in (release_hits + platform_hits)[:80]] or ["- No relevant release/compiler/platform strings found."]
 
-          report += ["", "## Linux version strings"]
-          report += ["- " + x for x in version_hits[:30]] or ["- No Linux version string found in decompressed payload."]
-          report += ["", "## 3.10 release strings"]
-          report += ["- " + x for x in release_hits[:60]] or ["- No 3.10 release string found."]
-          report += ["", "## Platform/compiler strings"]
-          report += ["- " + x for x in build_hits[:60]] or ["- No relevant platform/compiler strings found."]
-          report += ["", "## FDT marker offsets"]
-          report += ["- " + str(m.start()) for m in re.finditer(bytes.fromhex("d00dfeed"), image)][:30] or ["- No FDT marker found."]
-          Path("report/x9-kernel.txt").write_text("\\n".join(report) + "\\n")
+          report += ["", "## Container interpretation"]
+          report += [
+              "- The decompressed payload is not assumed to be a bootable kernel image merely because gzip decoding succeeded.",
+              "- The outer trailing region is inspected separately for appended DTBs or other data.",
+              "- This report does not establish compatibility with the M9+ board.",
+          ]
+
+          Path("report/x9-kernel.txt").write_text("\n".join(report) + "\n")
           PY
 
       - name: Capture X9 board layout for comparison
@@ -93,13 +131,12 @@ jobs:
             grep -E 'TARGET_BOARD_PLATFORM|TARGET_BOOTLOADER_BOARD_NAME|TARGET_ARCH|BOARD_KERNEL_CMDLINE|BOARD_KERNEL_BASE|BOARD_KERNEL_PAGESIZE|BOARD_MKBOOTIMG_ARGS|BOARD_BOOTIMAGE_PARTITION_SIZE|BOARD_RECOVERYIMAGE_PARTITION_SIZE|TARGET_PREBUILT_KERNEL' /tmp/e56ml/BoardConfig.mk
           } > report/x9-board-summary.txt
 
-      - name: Upload inspection report
+      - name: Upload text-only audit
         uses: actions/upload-artifact@v4
         with:
-          name: htc-m9p-x9-kernel-reference-decompressed-v2
+          name: htc-m9p-x9-kernel-reference-container-audit
           path: |
             report/x9-kernel.txt
-            report/x9-kernel-decompressed.bin.txt
             report/x9-BoardConfig.mk
             report/x9-recovery.fstab
             report/x9-fstab.mt6795
