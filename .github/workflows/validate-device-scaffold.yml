@@ -6,6 +6,7 @@ on:
       - android9-port-work
     paths:
       - "device/htc/hiau_ml_tuhl/**"
+      - "scripts/collect-stock-system.sh"
       - ".github/workflows/validate-device-scaffold.yml"
   workflow_dispatch:
 
@@ -18,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Validate evidence-backed board and product values
+      - name: Validate evidence-backed board, product and collector
         shell: bash
         run: |
           set -euo pipefail
@@ -31,6 +32,7 @@ jobs:
           device = (root / "device.mk").read_text()
           products = (root / "AndroidProducts.mk").read_text()
           readme = (root / "README.md").read_text()
+          collector = Path("scripts/collect-stock-system.sh")
 
           def assignment(text, key):
               for line in text.splitlines():
@@ -81,4 +83,13 @@ jobs:
           print("PASS: board platform, dual ABI, stock boot header and measured partitions")
           print("PASS: product registration, API-23 identity and legacy /system/vendor layout")
           print("PASS: no unverified 3.10.61 kernel selected for the 3.10.72 handset")
+
+          import subprocess
+          subprocess.run(["bash", "-n", str(collector)], check=True)
+          script = collector.read_text()
+          assert "adb exec-out su -c 'tar -cf - -C / system'" in script
+          assert "system_dump.tar.gz" in script
+          assert "/data" in script and "/sdcard" in script and "NVRAM" in script
+          assert "fastboot" not in script.lower() and "flash " not in script.lower()
+          print("PASS: read-only system collector parses and limits archive to /system")
           PY
